@@ -6,6 +6,7 @@ import numpy as np
 
 from hand_retarget.retarget.dex_adapter import (
     build_ref_value,
+    estimate_frame_from_hand_points,
     world_landmarks_to_mano,
     wrist_base_pose_from_world,
 )
@@ -46,10 +47,33 @@ def test_build_ref_value_position_and_vector():
     )
 
 
-def test_wrist_base_pose_from_world_returns_quaternion():
-    pts = _sample_world_landmarks()
-    pos, quat = wrist_base_pose_from_world(pts, "Right")
-    assert pos.shape == (3,)
-    assert quat.shape == (4,)
-    np.testing.assert_allclose(pos, pts[0], atol=1e-6)
-    np.testing.assert_allclose(np.linalg.norm(quat), 1.0, atol=1e-5)
+def test_wrist_base_pose_uses_robust_palm_frame():
+    points = _sample_world_landmarks()
+    points[13] = np.array([-0.01, 0.035, 0.001], dtype=np.float32)
+    points[17] = np.array([-0.03, 0.015, -0.001], dtype=np.float32)
+    position, quaternion = wrist_base_pose_from_world(points, "Right")
+    np.testing.assert_array_equal(position, points[0])
+    np.testing.assert_allclose(np.linalg.norm(quaternion), 1.0, atol=1e-6)
+
+
+def test_palm_frame_is_stable_under_landmark_noise():
+    points = np.zeros((21, 3), dtype=np.float32)
+    points[[0, 5, 9, 13, 17]] = [
+        [0.0, 0.0, 0.0],
+        [-0.04, 0.06, 0.0],
+        [-0.015, 0.075, 0.0],
+        [0.015, 0.072, 0.0],
+        [0.04, 0.055, 0.0],
+    ]
+    rng = np.random.default_rng(4)
+    frames = []
+    for _ in range(100):
+        noisy = points.copy()
+        noisy[[0, 5, 9, 13, 17]] += rng.normal(0.0, 0.001, (5, 3))
+        frames.append(estimate_frame_from_hand_points(noisy))
+    frames = np.asarray(frames)
+    identities = np.swapaxes(frames, 1, 2) @ frames
+    expected_identities = np.broadcast_to(np.eye(3), identities.shape)
+    np.testing.assert_allclose(identities, expected_identities, atol=1e-5)
+    assert np.min(np.abs(frames[:, 2, 1])) > 0.95
+    assert np.all(frames[:, 0, 2] < 0.0)

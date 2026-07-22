@@ -9,7 +9,8 @@ from pathlib import Path
 import numpy as np
 
 from hand_retarget.retarget.artifact import RetargetArtifact
-from hand_retarget.sim.assets import resolve_shadow_mujoco_xml
+from hand_retarget.retarget.embodiment import get_embodiment
+from hand_retarget.sim.assets import resolve_mujoco_xml
 from hand_retarget.video.io import write_video
 
 ProgressFn = Callable[[float, str], None]
@@ -20,17 +21,18 @@ class SimRuntimeError(RuntimeError):
     """Raised when MuJoCo simulation/rendering cannot run."""
 
 
-def render_bimanual_shadow(
+def render_bimanual(
     trajectory: RetargetArtifact,
     output_path: str | Path,
     *,
+    embodiment: str = "shadow",
     fps: float,
     width: int = 960,
     height: int = 720,
     download_assets: bool = True,
     progress: ProgressFn | None = None,
 ) -> Path:
-    """Render a two-hand Shadow Hand clip from a frame-aligned trajectory."""
+    """Render a two-hand clip from a frame-aligned trajectory."""
     try:
         import mujoco
     except ImportError as exc:
@@ -43,15 +45,19 @@ def render_bimanual_shadow(
             progress(max(0.0, min(1.0, frac)), msg)
 
     logger.info(
-        "MuJoCo render start: frames=%d fps=%.2f size=%dx%d",
+        "MuJoCo render start: embodiment=%s frames=%d fps=%.2f size=%dx%d",
+        embodiment,
         trajectory.num_frames,
         fps,
         width,
         height,
     )
     report(0.0, "Loading MuJoCo models")
-    model, left_addrs, right_addrs, carrier_ids = _build_shadow_model_and_mappings(
-        mujoco, trajectory, download_assets=download_assets
+    model, left_addrs, right_addrs, carrier_ids = _build_bimanual_model_and_mappings(
+        mujoco,
+        trajectory,
+        embodiment=embodiment,
+        download_assets=download_assets,
     )
     logger.info(
         "MuJoCo model ready: nq=%d left_joints=%d right_joints=%d",
@@ -90,6 +96,29 @@ def render_bimanual_shadow(
     return out
 
 
+def render_bimanual_shadow(
+    trajectory: RetargetArtifact,
+    output_path: str | Path,
+    *,
+    fps: float,
+    width: int = 960,
+    height: int = 720,
+    download_assets: bool = True,
+    progress: ProgressFn | None = None,
+) -> Path:
+    """Backward-compatible alias for Shadow Hand rendering."""
+    return render_bimanual(
+        trajectory,
+        output_path,
+        embodiment="shadow",
+        fps=fps,
+        width=width,
+        height=height,
+        download_assets=download_assets,
+        progress=progress,
+    )
+
+
 def _clamp_render_size_to_framebuffer(model, width: int, height: int) -> tuple[int, int]:
     """Clamp requested render size to model offscreen framebuffer limits."""
     vis = getattr(model, "vis", None)
@@ -116,18 +145,19 @@ def _clamp_render_size_to_framebuffer(model, width: int, height: int) -> tuple[i
     return out_w, out_h
 
 
-def _build_shadow_model_and_mappings(
+def _build_bimanual_model_and_mappings(
     mujoco,
     trajectory: RetargetArtifact,
     *,
+    embodiment: str,
     download_assets: bool,
 ):
-    left_xml = resolve_shadow_mujoco_xml("Left", download=download_assets)
-    right_xml = resolve_shadow_mujoco_xml("Right", download=download_assets)
+    left_xml = resolve_mujoco_xml(embodiment, "Left", download=download_assets)
+    right_xml = resolve_mujoco_xml(embodiment, "Right", download=download_assets)
     logger.info("Using MuJoCo XMLs: left=%s right=%s", left_xml, right_xml)
 
     parent = mujoco.MjSpec()
-    parent.modelname = "bimanual_shadow"
+    parent.modelname = f"bimanual_{embodiment}"
     left_carrier = parent.worldbody.add_body(name="left_carrier", pos=[-0.12, 0.0, 0.0])
     right_carrier = parent.worldbody.add_body(name="right_carrier", pos=[0.12, 0.0, 0.0])
     left_site = left_carrier.add_site(name="left_anchor", pos=[0.0, 0.0, 0.0])
@@ -140,10 +170,32 @@ def _build_shadow_model_and_mappings(
     parent.attach(right_spec, site=right_site, prefix="right-")
     model = parent.compile()
 
+    spec = get_embodiment(embodiment)
+    mujoco_names = list(spec.mujoco_joint_names) if spec.mujoco_joint_names else None
     left_names = trajectory.joint_names.get("Left", [])
     right_names = trajectory.joint_names.get("Right", [])
-    left_addrs = _joint_qpos_addrs(mujoco, model, left_names, side_prefix="left-", side="Left")
-    right_addrs = _joint_qpos_addrs(mujoco, model, right_names, side_prefix="right-", side="Right")
+    if mujoco_names:
+        if len(mujoco_names) not in {len(left_names), len(right_names)}:
+            raise SimRuntimeError(
+                f"Embodiment '{embodiment}' expects {len(mujoco_names)} MuJoCo joints, "
+                f"got Left={len(left_names)} Right={len(right_names)}."
+            )
+    left_addrs = _joint_qpos_addrs(
+        mujoco,
+        model,
+        left_names,
+        mujoco_joint_names=mujoco_names,
+        side_prefix="left-",
+        side="Left",
+    )
+    right_addrs = _joint_qpos_addrs(
+        mujoco,
+        model,
+        right_names,
+        mujoco_joint_names=mujoco_names,
+        side_prefix="right-",
+        side="Right",
+    )
     left_carrier_id = int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "left_carrier"))
     right_carrier_id = int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "right_carrier"))
     if left_carrier_id < 0 or right_carrier_id < 0:
@@ -156,13 +208,19 @@ def _joint_qpos_addrs(
     model,
     joint_names: list[str],
     *,
+    mujoco_joint_names: list[str] | None,
     side_prefix: str,
     side: str,
 ) -> list[int]:
     addrs: list[int] = []
     missing: list[str] = []
-    for name in joint_names:
-        raw_candidates = _joint_name_candidates(name, side)
+    for index, dex_name in enumerate(joint_names):
+        lookup_name = (
+            mujoco_joint_names[index]
+            if mujoco_joint_names is not None
+            else dex_name
+        )
+        raw_candidates = _joint_name_candidates(lookup_name, side)
         candidates = [f"{side_prefix}{candidate}" for candidate in raw_candidates]
         jid = -1
         for candidate in candidates:
@@ -170,7 +228,7 @@ def _joint_qpos_addrs(
             if jid >= 0:
                 break
         if jid < 0:
-            missing.append(name)
+            missing.append(f"{dex_name}->{lookup_name}")
             continue
         addrs.append(int(model.jnt_qposadr[jid]))
     if missing:

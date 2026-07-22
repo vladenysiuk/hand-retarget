@@ -12,6 +12,17 @@ import numpy as np
 
 from hand_retarget.pose.artifact import HAND_LABELS, LandmarkArtifact
 from hand_retarget.retarget.artifact import RetargetArtifact
+from hand_retarget.retarget.base_motion import (
+    BaseMotionSettings,
+    BaseReference,
+    WristRotationSettings,
+    estimate_base_position,
+    mount_wrist_trajectory,
+    reference_from_hand_image,
+    relative_wrist_trajectory,
+    shadow_wrist_joint_angles,
+    stabilize_base_trajectory,
+)
 from hand_retarget.retarget.dex_adapter import (
     build_ref_value,
     world_landmarks_to_mano,
@@ -21,7 +32,10 @@ from hand_retarget.retarget.embodiment import get_embodiment
 from hand_retarget.sim.assets import resolve_dex_urdf_dir
 
 DEFAULT_BASE_POS = np.array([[-0.12, 0.0, 0.0], [0.12, 0.0, 0.0]], dtype=np.float32)
-IDENTITY_QUAT = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+CAMERA_FACING_MOUNT_QUAT = np.array(
+    [np.sqrt(0.5), 0.0, 0.0, -np.sqrt(0.5)],
+    dtype=np.float32,
+)
 
 
 class RetargetRuntimeError(RuntimeError):
@@ -33,10 +47,9 @@ class RetargetConfig:
     embodiment: str = "shadow"
     missing_policy: str = "hold"
     download_assets: bool = True
-    base_motion_enabled: bool = True
-    base_interp_max_gap_frames: int = 5
-    base_hold_after_gap: bool = True
-    base_pos_scale: float = 1.0
+    fix_forearms_in_place: bool = True
+    wrist_smoothing_window: int = 7
+    wrist_outlier_z_score: float = 5.0
 
 
 ProgressFn = Callable[[float, str], None]
@@ -71,18 +84,60 @@ def run_retarget(
     num_frames = landmark_artifact.num_frames
     left_joint_names = list(left.optimizer.robot.dof_joint_names)
     right_joint_names = list(right.optimizer.robot.dof_joint_names)
-    if left_joint_names != right_joint_names:
-        raise RetargetRuntimeError("Left/right retargeters exposed different joint name layouts.")
+    if len(left_joint_names) != len(right_joint_names):
+        raise RetargetRuntimeError("Left/right retargeters exposed different DOF counts.")
     joint_names = left_joint_names
     dof = len(joint_names)
+    wrist_indices = [
+        joint_names.index(name)
+        for name in embodiment.wrist_joint_names
+        if name in joint_names
+    ]
+    has_internal_wrist = (
+        len(wrist_indices) == len(embodiment.wrist_joint_names)
+        and len(wrist_indices) > 0
+    )
 
     qpos = np.zeros((num_frames, len(HAND_LABELS), dof), dtype=np.float32)
     valid = np.zeros((num_frames, len(HAND_LABELS)), dtype=bool)
     last_qpos = [np.zeros(dof, dtype=np.float32), np.zeros(dof, dtype=np.float32)]
     has_last = [False, False]
-    base_pos = np.full((num_frames, len(HAND_LABELS), 3), np.nan, dtype=np.float32)
-    base_quat = np.full((num_frames, len(HAND_LABELS), 4), np.nan, dtype=np.float32)
-    base_valid = np.zeros((num_frames, len(HAND_LABELS)), dtype=bool)
+    if cfg.fix_forearms_in_place:
+        base_pos = np.broadcast_to(
+            DEFAULT_BASE_POS[None, :, :],
+            (num_frames, len(HAND_LABELS), 3),
+        ).copy()
+    else:
+        base_pos = np.full(
+            (num_frames, len(HAND_LABELS), 3),
+            np.nan,
+            dtype=np.float32,
+        )
+    if cfg.fix_forearms_in_place:
+        base_quat = np.tile(
+            CAMERA_FACING_MOUNT_QUAT,
+            (num_frames, len(HAND_LABELS), 1),
+        )
+    else:
+        base_quat = np.full(
+            (num_frames, len(HAND_LABELS), 4),
+            np.nan,
+            dtype=np.float32,
+        )
+    base_valid = np.ones((num_frames, len(HAND_LABELS)), dtype=bool)
+    raw_position_valid = np.zeros((num_frames, len(HAND_LABELS)), dtype=bool)
+    base_references: list[BaseReference | None] = [None, None]
+    base_settings = BaseMotionSettings()
+    raw_wrist_quat = np.full(
+        (num_frames, len(HAND_LABELS), 4),
+        np.nan,
+        dtype=np.float32,
+    )
+    raw_wrist_valid = np.zeros((num_frames, len(HAND_LABELS)), dtype=bool)
+    wrist_settings = WristRotationSettings(
+        smoothing_window=cfg.wrist_smoothing_window,
+        outlier_z_score=cfg.wrist_outlier_z_score,
+    )
     missing_not_detected = [0, 0]
     missing_nan = [0, 0]
     retarget_errors = [0, 0]
@@ -99,19 +154,32 @@ def run_retarget(
                 _store_missing(qpos, valid, last_qpos, has_last, t, slot, cfg.missing_policy)
                 continue
 
+            if not cfg.fix_forearms_in_place:
+                try:
+                    image = landmark_artifact.image_landmarks[t, slot]
+                    if base_references[slot] is None:
+                        base_references[slot] = reference_from_hand_image(image)
+                    base_pos[t, slot] = estimate_base_position(
+                        image,
+                        base_references[slot],
+                        DEFAULT_BASE_POS[slot],
+                        settings=base_settings,
+                    )
+                    raw_position_valid[t, slot] = True
+                except ValueError:
+                    raw_position_valid[t, slot] = False
+
             world = landmark_artifact.world_landmarks[t, slot]
             if np.isnan(world).any():
                 missing_nan[slot] += 1
                 _store_missing(qpos, valid, last_qpos, has_last, t, slot, cfg.missing_policy)
                 continue
-            if cfg.base_motion_enabled:
-                try:
-                    wrist_pos, wrist_quat = wrist_base_pose_from_world(world, hand_label)
-                    base_pos[t, slot] = wrist_pos
-                    base_quat[t, slot] = wrist_quat
-                    base_valid[t, slot] = True
-                except Exception:
-                    base_valid[t, slot] = False
+            try:
+                _, wrist_quat = wrist_base_pose_from_world(world, hand_label)
+                raw_wrist_quat[t, slot] = wrist_quat
+                raw_wrist_valid[t, slot] = True
+            except (ValueError, np.linalg.LinAlgError):
+                raw_wrist_valid[t, slot] = False
             try:
                 joint_pos = world_landmarks_to_mano(world, hand_label)  # (21, 3)
                 retargeting = retargeting_by_slot[slot]
@@ -129,21 +197,68 @@ def run_retarget(
                 retarget_errors[slot] += 1
                 _store_missing(qpos, valid, last_qpos, has_last, t, slot, cfg.missing_policy)
 
-    interp_counts = [0, 0]
-    hold_counts = [0, 0]
-    if cfg.base_motion_enabled:
-        _normalize_base_positions(base_pos, base_valid, cfg.base_pos_scale)
-        for slot in range(len(HAND_LABELS)):
-            stats = _fill_base_pose_gaps(
-                base_pos[:, slot, :],
-                base_quat[:, slot, :],
-                base_valid[:, slot],
-                max_gap=cfg.base_interp_max_gap_frames,
-                hold_after_gap=cfg.base_hold_after_gap,
-                default_pos=DEFAULT_BASE_POS[slot],
+    position_diagnostics: dict[str, float | int] = {}
+    if not cfg.fix_forearms_in_place:
+        for slot, hand_label in enumerate(HAND_LABELS):
+            raw_indices = np.flatnonzero(raw_position_valid[:, slot])
+            if raw_indices.size == 0:
+                base_pos[:, slot] = DEFAULT_BASE_POS[slot]
+                diagnostics: dict[str, float | int] = {
+                    "base_position_outlier_frames": 0,
+                    "base_position_interpolated_frames": num_frames,
+                    "raw_position_jerk": 0.0,
+                    "filtered_position_jerk": 0.0,
+                }
+            else:
+                filtered_position, diagnostics = stabilize_base_trajectory(
+                    base_pos[:, slot],
+                    raw_position_valid[:, slot],
+                    landmark_artifact.timestamps_ms,
+                    settings=base_settings,
+                )
+                first = int(raw_indices[0])
+                filtered_position += DEFAULT_BASE_POS[slot] - filtered_position[first]
+                base_pos[:, slot] = filtered_position
+            position_diagnostics.update(
+                {f"{hand_label.lower()}_{key}": value for key, value in diagnostics.items()}
             )
-            interp_counts[slot] = stats["interpolated"]
-            hold_counts[slot] = stats["held"]
+
+    wrist_diagnostics: dict[str, float | int] = {}
+    for slot, hand_label in enumerate(HAND_LABELS):
+        if cfg.fix_forearms_in_place and has_internal_wrist:
+            relative_quat, diagnostics = relative_wrist_trajectory(
+                raw_wrist_quat[:, slot],
+                raw_wrist_valid[:, slot],
+                settings=wrist_settings,
+            )
+            wrist_angles, clipping = shadow_wrist_joint_angles(relative_quat)
+            for angle_idx, joint_idx in enumerate(wrist_indices):
+                qpos[:, slot, joint_idx] = wrist_angles[:, angle_idx]
+            diagnostics.update(clipping)
+        elif cfg.fix_forearms_in_place:
+            diagnostics = {}
+        else:
+            base_quat[:, slot], diagnostics = mount_wrist_trajectory(
+                raw_wrist_quat[:, slot],
+                raw_wrist_valid[:, slot],
+                CAMERA_FACING_MOUNT_QUAT,
+                settings=wrist_settings,
+            )
+            for joint_idx in wrist_indices:
+                qpos[:, slot, joint_idx] = 0.0
+        wrist_diagnostics.update(
+            {f"{hand_label.lower()}_{key}": value for key, value in diagnostics.items()}
+        )
+
+    if cfg.fix_forearms_in_place and has_internal_wrist:
+        wrist_rotation_mode = "first-reliable-relative"
+        wrist_rotation_target = "internal-joints"
+    elif cfg.fix_forearms_in_place:
+        wrist_rotation_mode = "none"
+        wrist_rotation_target = "none"
+    else:
+        wrist_rotation_mode = "first-reliable-relative"
+        wrist_rotation_target = "carrier"
 
     metadata = {
         "embodiment": embodiment.name,
@@ -151,21 +266,37 @@ def run_retarget(
         "num_frames": num_frames,
         "left_valid_frames": int(np.count_nonzero(valid[:, 0])),
         "right_valid_frames": int(np.count_nonzero(valid[:, 1])),
-        "base_motion_enabled": cfg.base_motion_enabled,
-        "base_interp_max_gap_frames": cfg.base_interp_max_gap_frames,
-        "base_hold_after_gap": cfg.base_hold_after_gap,
-        "base_pos_scale": cfg.base_pos_scale,
-        "left_base_valid_frames": (
-            int(np.count_nonzero(base_valid[:, 0])) if cfg.base_motion_enabled else 0
-        ),
-        "right_base_valid_frames": (
-            int(np.count_nonzero(base_valid[:, 1])) if cfg.base_motion_enabled else 0
-        ),
-        "left_base_interpolated_frames": interp_counts[0],
-        "right_base_interpolated_frames": interp_counts[1],
-        "left_base_held_frames": hold_counts[0],
-        "right_base_held_frames": hold_counts[1],
+        "base_position_mode": "fixed" if cfg.fix_forearms_in_place else "tracked",
+        "camera_facing_mount_quat_wxyz": CAMERA_FACING_MOUNT_QUAT.tolist(),
+        "wrist_rotation_mode": wrist_rotation_mode,
+        "wrist_rotation_target": wrist_rotation_target,
+        "wrist_rotation_smoothing_window": cfg.wrist_smoothing_window,
+        "wrist_rotation_outlier_z_score": cfg.wrist_outlier_z_score,
+        "left_base_valid_frames": num_frames,
+        "right_base_valid_frames": num_frames,
+        "left_raw_wrist_valid_frames": int(np.count_nonzero(raw_wrist_valid[:, 0])),
+        "right_raw_wrist_valid_frames": int(np.count_nonzero(raw_wrist_valid[:, 1])),
+        **wrist_diagnostics,
     }
+    if cfg.fix_forearms_in_place:
+        metadata["fixed_base_positions"] = DEFAULT_BASE_POS.tolist()
+        if has_internal_wrist:
+            metadata["wrist_rotation_joint_names"] = list(embodiment.wrist_joint_names)
+    else:
+        metadata.update(
+            {
+                "base_position_smoothing_window": base_settings.smoothing_window,
+                "base_position_image_xy_scale": base_settings.image_xy_scale,
+                "base_position_depth_scale": base_settings.depth_scale,
+                "left_raw_base_position_valid_frames": int(
+                    np.count_nonzero(raw_position_valid[:, 0])
+                ),
+                "right_raw_base_position_valid_frames": int(
+                    np.count_nonzero(raw_position_valid[:, 1])
+                ),
+                **position_diagnostics,
+            }
+        )
     logger.info(
         "Retargeting done: left_valid=%d right_valid=%d "
         "left_missing=(not_detected:%d nan:%d err:%d) "
@@ -179,24 +310,19 @@ def run_retarget(
         missing_nan[1],
         retarget_errors[1],
     )
-    if cfg.base_motion_enabled:
-        logger.info(
-            "Base motion done: left_valid=%d right_valid=%d left_interp=%d right_interp=%d "
-            "left_held=%d right_held=%d",
-            metadata["left_base_valid_frames"],
-            metadata["right_base_valid_frames"],
-            metadata["left_base_interpolated_frames"],
-            metadata["right_base_interpolated_frames"],
-            metadata["left_base_held_frames"],
-            metadata["right_base_held_frames"],
-        )
+    logger.info(
+        "Carrier mode=%s: left_wrist_raw=%d right_wrist_raw=%d",
+        metadata["base_position_mode"],
+        metadata["left_raw_wrist_valid_frames"],
+        metadata["right_raw_wrist_valid_frames"],
+    )
     return RetargetArtifact(
         timestamps_ms=landmark_artifact.timestamps_ms,
         qpos=qpos,
         valid=valid,
-        base_pos=base_pos if cfg.base_motion_enabled else None,
-        base_quat=base_quat if cfg.base_motion_enabled else None,
-        base_valid=base_valid if cfg.base_motion_enabled else None,
+        base_pos=base_pos,
+        base_quat=base_quat,
+        base_valid=base_valid,
         joint_names={"Left": joint_names, "Right": joint_names},
         metadata=metadata,
     )
@@ -251,81 +377,3 @@ def _store_missing(
         qpos[frame_idx, slot] = last_qpos[slot]
     else:
         qpos[frame_idx, slot] = 0.0
-
-
-def _normalize_base_positions(base_pos: np.ndarray, base_valid: np.ndarray, scale: float) -> None:
-    """Center each hand trajectory near the default anchors and apply scale."""
-    for slot in range(base_pos.shape[1]):
-        valid_idx = np.where(base_valid[:, slot])[0]
-        if valid_idx.size == 0:
-            continue
-        first = valid_idx[0]
-        origin = base_pos[first, slot].copy()
-        base_pos[:, slot, :] = (base_pos[:, slot, :] - origin) * float(scale)
-        base_pos[:, slot, :] += DEFAULT_BASE_POS[slot]
-
-
-def _fill_base_pose_gaps(
-    pos: np.ndarray,
-    quat: np.ndarray,
-    valid: np.ndarray,
-    *,
-    max_gap: int,
-    hold_after_gap: bool,
-    default_pos: np.ndarray,
-) -> dict[str, int]:
-    """Interpolate short invalid runs and hold on long runs."""
-    interpolated = 0
-    held = 0
-    valid_idx = np.where(valid)[0]
-    if valid_idx.size == 0:
-        pos[:] = default_pos
-        quat[:] = IDENTITY_QUAT
-        return {"interpolated": 0, "held": int(pos.shape[0])}
-
-    for i in range(len(valid_idx) - 1):
-        start = int(valid_idx[i])
-        end = int(valid_idx[i + 1])
-        gap = end - start - 1
-        if gap <= 0 or gap > max_gap:
-            continue
-        for k in range(1, gap + 1):
-            alpha = k / (gap + 1)
-            t = start + k
-            pos[t] = (1.0 - alpha) * pos[start] + alpha * pos[end]
-            quat[t] = _nlerp_quat(quat[start], quat[end], alpha)
-            valid[t] = True
-            interpolated += 1
-
-    if hold_after_gap:
-        first = int(valid_idx[0])
-        if first > 0:
-            pos[:first] = pos[first]
-            quat[:first] = quat[first]
-            held += first
-            valid[:first] = True
-        last_pose_pos = pos[first].copy()
-        last_pose_quat = quat[first].copy()
-        for t in range(first + 1, pos.shape[0]):
-            if valid[t]:
-                last_pose_pos = pos[t].copy()
-                last_pose_quat = quat[t].copy()
-                continue
-            pos[t] = last_pose_pos
-            quat[t] = last_pose_quat
-            valid[t] = True
-            held += 1
-    return {"interpolated": interpolated, "held": held}
-
-
-def _nlerp_quat(q0: np.ndarray, q1: np.ndarray, alpha: float) -> np.ndarray:
-    """Normalized linear quaternion interpolation (wxyz)."""
-    a = np.asarray(q0, dtype=np.float32)
-    b = np.asarray(q1, dtype=np.float32)
-    if float(np.dot(a, b)) < 0.0:
-        b = -b
-    q = (1.0 - alpha) * a + alpha * b
-    norm = float(np.linalg.norm(q))
-    if norm <= 1e-8:
-        return IDENTITY_QUAT.copy()
-    return (q / norm).astype(np.float32)

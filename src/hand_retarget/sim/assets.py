@@ -11,6 +11,7 @@ import zipfile
 from pathlib import Path
 
 from hand_retarget.pose.model import default_cache_dir
+from hand_retarget.retarget.embodiment import get_embodiment
 
 DEX_URDF_ZIP_URL = "https://codeload.github.com/dexsuite/dex-urdf/zip/refs/heads/main"
 MUJOCO_MENAGERIE_ZIP_URL = (
@@ -74,25 +75,37 @@ def resolve_mujoco_menagerie_dir(*, download: bool = True) -> Path:
     )
 
 
-def resolve_shadow_mujoco_xml(hand_label: str, *, download: bool = True) -> Path:
-    """Resolve left/right Shadow Hand MJCF path, with env var overrides."""
+def resolve_mujoco_xml(
+    embodiment_name: str,
+    hand_label: str,
+    *,
+    download: bool = True,
+) -> Path:
+    """Resolve left/right MJCF path for a registered hand embodiment."""
     if hand_label not in {"Left", "Right"}:
         raise ValueError("hand_label must be 'Left' or 'Right'.")
-    env_key = "HAND_RETARGET_MUJOCO_LEFT_XML"
-    if hand_label == "Right":
-        env_key = "HAND_RETARGET_MUJOCO_RIGHT_XML"
-    override = os.environ.get(env_key)
-    if override:
-        path = Path(override).expanduser()
-        if not path.is_file():
-            raise AssetResolutionError(f"{env_key} points to missing file: {path}")
-        return path
+    embodiment = get_embodiment(embodiment_name)
+    if embodiment.name == "shadow":
+        env_key = "HAND_RETARGET_MUJOCO_LEFT_XML"
+        if hand_label == "Right":
+            env_key = "HAND_RETARGET_MUJOCO_RIGHT_XML"
+        override = os.environ.get(env_key)
+        if override:
+            path = Path(override).expanduser()
+            if not path.is_file():
+                raise AssetResolutionError(f"{env_key} points to missing file: {path}")
+            return path
     menagerie = resolve_mujoco_menagerie_dir(download=download)
     filename = "left_hand.xml" if hand_label == "Left" else "right_hand.xml"
-    path = menagerie / "shadow_hand" / filename
+    path = menagerie / embodiment.mujoco_package / filename
     if not path.is_file():
         raise AssetResolutionError(f"Missing expected MJCF file: {path}")
     return path
+
+
+def resolve_shadow_mujoco_xml(hand_label: str, *, download: bool = True) -> Path:
+    """Resolve left/right Shadow Hand MJCF path, with env var overrides."""
+    return resolve_mujoco_xml("shadow", hand_label, download=download)
 
 
 def _download_and_extract_zip(

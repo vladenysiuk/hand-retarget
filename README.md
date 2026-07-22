@@ -3,8 +3,8 @@
 An MVP that lets you upload a video of hand motion, runs Google MediaPipe's
 Hand Landmarker over every frame (VIDEO running mode, up to two hands, automatic
 left/right classification), stores frame-aligned landmark data, retargets both
-hands to a five-finger Shadow Hand embodiment via `dex-retargeting`, and
-renders a bimanual MuJoCo clip.
+hands to a selectable robot hand embodiment (Shadow, Allegro, or LEAP) via
+`dex-retargeting`, and renders a bimanual MuJoCo clip.
 
 Pipeline slice:
 `footage -> pose estimation -> retargeting -> MuJoCo -> rendered footage`.
@@ -16,7 +16,7 @@ upload video
   -> decode frames (OpenCV)
   -> MediaPipe Hand Landmarker (VIDEO mode, up to 2 hands)
   -> frame-aligned landmark artifact (landmarks.npz + metadata.json)
-  -> dex-retargeting (bimanual Shadow Hand trajectory)
+  -> dex-retargeting (bimanual robot-hand trajectory)
   -> MuJoCo render (retargeted.mp4)
   -> draw landmarks back onto original frames
   -> encode browser-playable MP4 (H.264, audio copied when present)
@@ -47,7 +47,14 @@ hand-retarget-app
 python -m hand_retarget.app
 ```
 
-Then open the printed local URL, upload a video, and click **Process video**.
+Then open the printed local URL. Use **Process video** to run the full pipeline,
+or **Retarget from landmarks** to re-run retargeting + MuJoCo from an existing
+`landmarks.npz` (or job directory) without rerunning MediaPipe.
+
+Select the target robot hand from the dropdown: **Shadow Hand**, **Allegro Hand**,
+or **LEAP Hand**. All hands use fixed forearm mounts in the scene; only Shadow
+maps global wrist rotation onto internal WRJ joints.
+
 On first run, model/assets are downloaded and cached under
 `~/.cache/hand_retarget/` (override with `HAND_RETARGET_CACHE_DIR`).
 
@@ -76,7 +83,7 @@ Each run writes a job directory containing:
 | File | Description |
 | --- | --- |
 | `annotated.mp4` | Original footage with landmarks + skeleton drawn on top |
-| `retargeted.mp4` | MuJoCo render of retargeted bimanual Shadow Hands |
+| `retargeted.mp4` | MuJoCo render of retargeted bimanual robot hands |
 | `landmarks.npz` | Frame-aligned arrays (see below) |
 | `metadata.json` | Human-readable run summary |
 | `retargeted_joints.npz` | Frame-aligned bilateral robot joint trajectories |
@@ -99,6 +106,21 @@ so frame alignment is never lost.
 
 The landmark artifact is intentionally decoupled from rendering so later
 retargeting stages can consume it without rerunning MediaPipe.
+
+### Retarget-only re-run (Python API)
+
+```python
+from hand_retarget.pipeline import run_retarget_from_landmarks
+
+result = run_retarget_from_landmarks(
+    "path/to/job_dir_or_landmarks.npz",
+    embodiment="allegro",
+)
+```
+
+This writes fresh `retargeted_joints.npz`, `retarget_metadata.json`, and
+`retargeted.mp4` under a new output directory (fps is taken from landmark
+metadata when present).
 
 ## Tests
 

@@ -3,25 +3,71 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 import gradio as gr
 
-from hand_retarget.pipeline import run_pipeline
+from hand_retarget.pipeline import run_pipeline, run_retarget_from_landmarks
+from hand_retarget.retarget.embodiment import embodiment_choices
 
 # Module-level singleton so Gradio injects progress without a call in defaults.
 _PROGRESS = gr.Progress()
 
+_LABEL_TO_KEY = dict(embodiment_choices())
+_DEFAULT_LABEL = next(iter(_LABEL_TO_KEY))
 
-def _process(video_path: str | None, progress: gr.Progress = _PROGRESS):
-    """Gradio callback: run the pipeline and return outputs for the UI."""
+
+def _format_retarget_status(result) -> str:
+    meta = result.retarget_artifact.metadata if result.retarget_artifact else {}
+    embodiment_name = meta.get("embodiment", "unknown")
+    lines = [f"Embodiment: {embodiment_name}."]
+    if result.retarget_artifact is not None:
+        left_valid = int(result.retarget_artifact.valid[:, 0].sum())
+        right_valid = int(result.retarget_artifact.valid[:, 1].sum())
+        lines.append(f"Retarget valid frames - Left: {left_valid}, Right: {right_valid}.")
+        if meta.get("base_position_mode") == "fixed":
+            if meta.get("wrist_rotation_target") == "internal-joints":
+                lines.append(
+                    "Fixed camera-facing mounts; wrist rotation mapped to internal joints - "
+                    f"raw wrist frames Left: {meta.get('left_raw_wrist_valid_frames', 0)}, "
+                    f"Right: {meta.get('right_raw_wrist_valid_frames', 0)}."
+                )
+            else:
+                lines.append(
+                    "Fixed camera-facing mounts; finger motion only (no wrist DOFs) - "
+                    f"raw wrist frames Left: {meta.get('left_raw_wrist_valid_frames', 0)}, "
+                    f"Right: {meta.get('right_raw_wrist_valid_frames', 0)}."
+                )
+        elif meta.get("base_position_mode") == "tracked":
+            lines.append(
+                "Tracked carrier positions; stabilized wrist rotation uses the carrier - "
+                f"raw wrist frames Left: {meta.get('left_raw_wrist_valid_frames', 0)}, "
+                f"Right: {meta.get('right_raw_wrist_valid_frames', 0)}."
+            )
+    return "\n".join(lines)
+
+
+def _process_video(
+    video_path: str | None,
+    hand_label: str,
+    progress: gr.Progress = _PROGRESS,
+):
+    """Gradio callback: run the full pipeline and return outputs for the UI."""
     if not video_path:
         raise gr.Error("Please upload a video first.")
+
+    embodiment = _LABEL_TO_KEY.get(hand_label, "shadow")
 
     def report(fraction: float, message: str) -> None:
         progress(fraction, desc=message)
 
     try:
-        result = run_pipeline(video_path, progress=report)
+        result = run_pipeline(
+            video_path,
+            embodiment=embodiment,
+            fix_forearms_in_place=True,
+            progress=report,
+        )
     except Exception as exc:  # noqa: BLE001 - present a friendly UI error
         raise gr.Error(f"Processing failed: {exc}") from exc
 
@@ -29,26 +75,50 @@ def _process(video_path: str | None, progress: gr.Progress = _PROGRESS):
     status = (
         f"Detected at least one hand in {result.num_detected} / {result.num_frames} frames "
         f"({rate:.0%}).\n"
-        f"Resolution: {result.info.width}x{result.info.height} @ {result.info.fps:.2f} fps."
+        f"Resolution: {result.info.width}x{result.info.height} @ {result.info.fps:.2f} fps.\n"
+        f"{_format_retarget_status(result)}"
     )
-    if result.retarget_artifact is not None:
-        left_valid = int(result.retarget_artifact.valid[:, 0].sum())
-        right_valid = int(result.retarget_artifact.valid[:, 1].sum())
-        status += f"\nRetarget valid frames - Left: {left_valid}, Right: {right_valid}."
-        meta = result.retarget_artifact.metadata
-        if meta.get("base_motion_enabled"):
-            status += (
-                "\nBase pose valid/interp - "
-                f"Left: {meta.get('left_base_valid_frames', 0)}/"
-                f"{meta.get('left_base_interpolated_frames', 0)}, "
-                f"Right: {meta.get('right_base_valid_frames', 0)}/"
-                f"{meta.get('right_base_interpolated_frames', 0)}."
-            )
     return (
         str(result.annotated_video),
         str(result.retargeted_video) if result.retargeted_video else None,
         str(result.landmarks_npz),
         str(result.metadata_json),
+        str(result.retarget_npz) if result.retarget_npz else None,
+        str(result.retarget_metadata_json) if result.retarget_metadata_json else None,
+        status,
+    )
+
+
+def _process_landmarks(
+    landmarks_path: str | None,
+    hand_label: str,
+    progress: gr.Progress = _PROGRESS,
+):
+    """Gradio callback: retarget from an existing landmark artifact."""
+    if not landmarks_path:
+        raise gr.Error("Please upload landmarks.npz or a job directory first.")
+
+    embodiment = _LABEL_TO_KEY.get(hand_label, "shadow")
+
+    def report(fraction: float, message: str) -> None:
+        progress(fraction, desc=message)
+
+    try:
+        result = run_retarget_from_landmarks(
+            landmarks_path,
+            embodiment=embodiment,
+            fix_forearms_in_place=True,
+            progress=report,
+        )
+    except Exception as exc:  # noqa: BLE001 - present a friendly UI error
+        raise gr.Error(f"Retargeting failed: {exc}") from exc
+
+    status = (
+        f"Loaded {result.num_frames} frames from {Path(landmarks_path).name}.\n"
+        f"{_format_retarget_status(result)}"
+    )
+    return (
+        str(result.retargeted_video) if result.retargeted_video else None,
         str(result.retarget_npz) if result.retarget_npz else None,
         str(result.retarget_metadata_json) if result.retarget_metadata_json else None,
         status,
@@ -69,40 +139,80 @@ def _video_component(label: str) -> gr.Video:
 
 
 def build_demo() -> gr.Blocks:
+    hand_choices = [label for label, _ in embodiment_choices()]
+
     with gr.Blocks(title="Hand Landmarks") as demo:
         gr.Markdown(
             "# Hand Landmark Extractor\n"
-            "Upload footage of hand motion. MediaPipe estimates 21 landmarks "
-            "for up to two hands per frame (automatic left/right), and the "
-            "landmarks are drawn back onto the original video."
+            "Upload footage of hand motion or an existing landmark artifact. "
+            "MediaPipe estimates 21 landmarks for up to two hands per frame, "
+            "then retargets to a selectable robot hand with fixed forearm mounts."
         )
-        with gr.Row():
-            with gr.Column():
-                video_in = _video_component("Input video")
-                run_btn = gr.Button("Process video", variant="primary")
-            with gr.Column():
-                video_out = _video_component("Annotated preview")
-                sim_video_out = _video_component("Retargeted MuJoCo preview")
-                status = gr.Textbox(label="Status", lines=3, interactive=False)
-        with gr.Row():
-            npz_out = gr.File(label="Landmarks (landmarks.npz)")
-            json_out = gr.File(label="Metadata (metadata.json)")
-            retarget_npz_out = gr.File(label="Retargeted joints (retargeted_joints.npz)")
-            retarget_json_out = gr.File(label="Retarget metadata (retarget_metadata.json)")
+        with gr.Tabs():
+            with gr.Tab("Process video"):
+                with gr.Row():
+                    with gr.Column():
+                        video_in = _video_component("Input video")
+                        hand_video = gr.Dropdown(
+                            choices=hand_choices,
+                            value=_DEFAULT_LABEL,
+                            label="Robot hand",
+                        )
+                        run_btn = gr.Button("Process video", variant="primary")
+                    with gr.Column():
+                        video_out = _video_component("Annotated preview")
+                        sim_video_out = _video_component("Retargeted MuJoCo preview")
+                        status = gr.Textbox(label="Status", lines=4, interactive=False)
+                with gr.Row():
+                    npz_out = gr.File(label="Landmarks (landmarks.npz)")
+                    json_out = gr.File(label="Metadata (metadata.json)")
+                    retarget_npz_out = gr.File(label="Retargeted joints (retargeted_joints.npz)")
+                    retarget_json_out = gr.File(label="Retarget metadata (retarget_metadata.json)")
 
-        run_btn.click(
-            fn=_process,
-            inputs=[video_in],
-            outputs=[
-                video_out,
-                sim_video_out,
-                npz_out,
-                json_out,
-                retarget_npz_out,
-                retarget_json_out,
-                status,
-            ],
-        )
+                run_btn.click(
+                    fn=_process_video,
+                    inputs=[video_in, hand_video],
+                    outputs=[
+                        video_out,
+                        sim_video_out,
+                        npz_out,
+                        json_out,
+                        retarget_npz_out,
+                        retarget_json_out,
+                        status,
+                    ],
+                )
+
+            with gr.Tab("Retarget from landmarks"):
+                with gr.Row():
+                    with gr.Column():
+                        landmarks_in = gr.File(
+                            label="Landmarks (landmarks.npz or job folder)",
+                            file_types=[".npz"],
+                        )
+                        hand_landmarks = gr.Dropdown(
+                            choices=hand_choices,
+                            value=_DEFAULT_LABEL,
+                            label="Robot hand",
+                        )
+                        rerun_btn = gr.Button("Retarget", variant="primary")
+                    with gr.Column():
+                        rerun_sim_out = _video_component("Retargeted MuJoCo preview")
+                        rerun_status = gr.Textbox(label="Status", lines=4, interactive=False)
+                with gr.Row():
+                    rerun_npz_out = gr.File(label="Retargeted joints (retargeted_joints.npz)")
+                    rerun_json_out = gr.File(label="Retarget metadata (retarget_metadata.json)")
+
+                rerun_btn.click(
+                    fn=_process_landmarks,
+                    inputs=[landmarks_in, hand_landmarks],
+                    outputs=[
+                        rerun_sim_out,
+                        rerun_npz_out,
+                        rerun_json_out,
+                        rerun_status,
+                    ],
+                )
     return demo
 
 
