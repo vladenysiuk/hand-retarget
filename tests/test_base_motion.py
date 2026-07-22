@@ -133,7 +133,6 @@ def test_relative_wrist_trajectory_anchors_first_reliable_frame_to_identity():
     np.testing.assert_allclose(relative[0], [1.0, 0.0, 0.0, 0.0], atol=1e-6)
     assert abs(float(relative[-1] @ relative[0])) < 0.95
 
-
 def test_shadow_wrist_decomposition_identity_and_limits():
     quaternion = np.stack(
         [
@@ -147,3 +146,4 @@ def test_shadow_wrist_decomposition_identity_and_limits():
     np.testing.assert_allclose(angles[1], [-0.2, 0.3], atol=1e-6)
     np.testing.assert_allclose(angles[2], [0.174533, 0.488692], atol=1e-6)
     assert clipping == {"wrj1_clipped_frames": 1, "wrj2_clipped_frames": 1}
+

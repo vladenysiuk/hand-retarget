@@ -21,3 +21,4 @@ venv/
 outputs/
 *.mp4
 !tests/**/*.mp4
+MUJOCO_LOG.TXT

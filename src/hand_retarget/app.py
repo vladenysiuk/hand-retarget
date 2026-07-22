@@ -50,6 +50,7 @@ def _format_retarget_status(result) -> str:
 def _process_video(
     video_path: str | None,
     hand_label: str,
+    enable_carrier_motion: bool = False,
     progress: gr.Progress = _PROGRESS,
 ):
     """Gradio callback: run the full pipeline and return outputs for the UI."""
@@ -65,7 +66,7 @@ def _process_video(
         result = run_pipeline(
             video_path,
             embodiment=embodiment,
-            fix_forearms_in_place=True,
+            fix_forearms_in_place=not enable_carrier_motion,
             progress=report,
         )
     except Exception as exc:  # noqa: BLE001 - present a friendly UI error
@@ -92,6 +93,7 @@ def _process_video(
 def _process_landmarks(
     landmarks_path: str | None,
     hand_label: str,
+    enable_carrier_motion: bool = False,
     progress: gr.Progress = _PROGRESS,
 ):
     """Gradio callback: retarget from an existing landmark artifact."""
@@ -107,7 +109,7 @@ def _process_landmarks(
         result = run_retarget_from_landmarks(
             landmarks_path,
             embodiment=embodiment,
-            fix_forearms_in_place=True,
+            fix_forearms_in_place=not enable_carrier_motion,
             progress=report,
         )
     except Exception as exc:  # noqa: BLE001 - present a friendly UI error
@@ -146,7 +148,8 @@ def build_demo() -> gr.Blocks:
             "# Hand Landmark Extractor\n"
             "Upload footage of hand motion or an existing landmark artifact. "
             "MediaPipe estimates 21 landmarks for up to two hands per frame, "
-            "then retargets to a selectable robot hand with fixed forearm mounts."
+            "then retargets to a selectable robot hand. Fixed forearm mounts are "
+            "used by default; enable carrier motion to track hand position in space."
         )
         with gr.Tabs():
             with gr.Tab("Process video"):
@@ -157,6 +160,14 @@ def build_demo() -> gr.Blocks:
                             choices=hand_choices,
                             value=_DEFAULT_LABEL,
                             label="Robot hand",
+                        )
+                        carrier_motion_video = gr.Checkbox(
+                            label="Enable carrier motion",
+                            value=False,
+                            info=(
+                                "Track hand position and wrist rotation on moving "
+                                "carrier bodies instead of fixed mounts."
+                            ),
                         )
                         run_btn = gr.Button("Process video", variant="primary")
                     with gr.Column():
@@ -171,7 +182,7 @@ def build_demo() -> gr.Blocks:
 
                 run_btn.click(
                     fn=_process_video,
-                    inputs=[video_in, hand_video],
+                    inputs=[video_in, hand_video, carrier_motion_video],
                     outputs=[
                         video_out,
                         sim_video_out,
@@ -195,6 +206,14 @@ def build_demo() -> gr.Blocks:
                             value=_DEFAULT_LABEL,
                             label="Robot hand",
                         )
+                        carrier_motion_landmarks = gr.Checkbox(
+                            label="Enable carrier motion",
+                            value=False,
+                            info=(
+                                "Track hand position and wrist rotation on moving "
+                                "carrier bodies instead of fixed mounts."
+                            ),
+                        )
                         rerun_btn = gr.Button("Retarget", variant="primary")
                     with gr.Column():
                         rerun_sim_out = _video_component("Retargeted MuJoCo preview")
@@ -205,7 +224,7 @@ def build_demo() -> gr.Blocks:
 
                 rerun_btn.click(
                     fn=_process_landmarks,
-                    inputs=[landmarks_in, hand_landmarks],
+                    inputs=[landmarks_in, hand_landmarks, carrier_motion_landmarks],
                     outputs=[
                         rerun_sim_out,
                         rerun_npz_out,
